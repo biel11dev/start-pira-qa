@@ -186,7 +186,9 @@ const PDV = () => {
   const [gastosBarSubView, setGastosBarSubView] = useState("semanas"); // "semanas" ou "funcionarios"
   const [gastosBarFiltroDataInicio, setGastosBarFiltroDataInicio] = useState("");
   const [gastosBarFiltroDataFim, setGastosBarFiltroDataFim] = useState("");
-  const [gastosBarFiltroTipo, setGastosBarFiltroTipo] = useState("todos"); // todos | PRODUTO | VALE | DESCONTO
+  const [gastosBarFiltroTipo, setGastosBarFiltroTipo] = useState("todos"); // todos | PRODUTO | VALE | DESCONTO | PREMIO
+  const [gastosBarPremios, setGastosBarPremios] = useState([]); // prêmios por semana (sem vínculo com funcionário)
+  const [comprovantesPremio, setComprovantesPremio] = useState(null); // { premio, loading, imagem1, imagem2 }
 
   // Seleção de unidade por grupo de produto (productId → estoqueId selecionado)
   const [selectedProductUnits, setSelectedProductUnits] = useState({});
@@ -1311,18 +1313,24 @@ const PDV = () => {
       await axios.put(`${API_URL}/api/pdv-caixa-controle/fechar`, {
         observacao: caixaObsFechar || null,
       }, { headers: { Authorization: `Bearer ${token}` } });
-      setMessage({ show: true, text: "Caixa fechado com sucesso!", type: "success" });
+      setMessage({ show: true, text: "Caixa fechado com sucesso! BAG, MÁQUINA e CAIXA foram zerados.", type: "success" });
       setTimeout(() => setMessage(null), 3000);
       setShowFecharCaixaModal(false);
       setCaixaObsFechar("");
       setCaixaAlerta(false);
       fetchCaixaAtual();
+      fetchOrigemSaldos();
     } catch (error) {
       setMessage({ show: true, text: error.response?.data?.error || "Erro ao fechar caixa!", type: "error" });
       setTimeout(() => setMessage(null), 3000);
     }
     setIsLoadingCaixa(false);
   };
+
+  // Saldos atualizados para conferir o que será zerado no fechamento
+  useEffect(() => {
+    if (showFecharCaixaModal) fetchOrigemSaldos();
+  }, [showFecharCaixaModal]);
 
   const handleRegistrarTransacao = async () => {
     if (!transacaoCategoria || !transacaoValor || parseFloat(transacaoValor) <= 0) {
@@ -1362,6 +1370,12 @@ const PDV = () => {
       setGastosBarSemanas(res.data);
     } catch (error) {
       console.error("Erro ao buscar gastos bar:", error);
+    }
+    try {
+      const res = await axios.get(`${API_URL}/api/pdv-premio/semanas`);
+      setGastosBarPremios(res.data);
+    } catch (error) {
+      console.error("Erro ao buscar prêmios:", error);
     }
     setIsLoadingGastosBar(false);
   };
@@ -1421,6 +1435,43 @@ const PDV = () => {
       })
       .filter((func) => func.itens.length > 0);
   }, [gastosBarResumo, gastosBarFiltroDataInicio, gastosBarFiltroDataFim, gastosBarFiltroTipo]);
+
+  const gastosBarPremiosFiltrados = useMemo(
+    () =>
+      gastosBarPremios
+        .map((semana) => {
+          const premios = (semana.premios || []).filter((p) => gastosBarDentroDoPeriodo(p.createdAt));
+          return { ...semana, premios, total: premios.reduce((s, p) => s + (p.valor || 0), 0) };
+        })
+        .filter((semana) => semana.premios.length > 0),
+    [gastosBarPremios, gastosBarFiltroDataInicio, gastosBarFiltroDataFim]
+  );
+
+  const abrirComprovantesPremio = async (premio) => {
+    setComprovantesPremio({ premio, loading: true });
+    try {
+      const res = await axios.get(`${API_URL}/api/pdv-premio/${premio.id}/comprovantes`);
+      setComprovantesPremio({ premio, loading: false, imagem1: res.data?.imagem1, imagem2: res.data?.imagem2 });
+    } catch (error) {
+      setComprovantesPremio(null);
+      alert(error.response?.data?.error || "Não foi possível carregar os comprovantes");
+    }
+  };
+
+  const renderItemPremio = (p) => (
+    <div key={p.id} className="pdv-gastos-bar-item">
+      <div className="pdv-gastos-bar-item-info">
+        <FaTrophy size={11} />
+        <strong>{(p.origens || []).length > 0 ? p.origens.map((o) => `${o.nome} ${formatCurrency(o.valor)}`).join(" · ") : "Prêmio de máquina"}</strong>
+        {p.observacao && <span className="pdv-gastos-bar-item-desc">{p.observacao}</span>}
+        <span className="pdv-gastos-bar-item-time">{new Date(p.createdAt).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</span>
+      </div>
+      <div className="pdv-gastos-bar-item-actions">
+        <button className="pdv-origem-historico-btn" onClick={() => abrirComprovantesPremio(p)} title="Ver comprovantes"><FaImage size={12} /> Comprovantes</button>
+        <span className="pdv-gastos-bar-item-valor negativo">- {formatCurrency(p.valor)}</span>
+      </div>
+    </div>
+  );
 
   const registrarGastosBarPorVale = async (itensVenda, totalVenda, pagamentosSplit) => {
     const valorVale = pagamentosSplit?.length
@@ -3852,6 +3903,7 @@ const PDV = () => {
                     { valor: "PRODUTO", label: "🍺 Gasto" },
                     { valor: "VALE", label: "💵 Vale" },
                     { valor: "DESCONTO", label: "🏷️ Desconto" },
+                    { valor: "PREMIO", label: "🎰 Prêmio" },
                   ].map((op) => (
                     <button
                       key={op.valor}
@@ -3869,8 +3921,48 @@ const PDV = () => {
                 <div className="pdv-caixa-fechado-state"><FaSpinner className="loading-iconn" size={30} /><p>Carregando...</p></div>
               ) : (
                 <>
+                  {/* Prêmios de máquina: independentes de funcionários */}
+                  {gastosBarFiltroTipo === "PREMIO" && (
+                    <div className="pdv-gastos-bar-semanas">
+                      <p className="pdv-gastos-bar-note">Prêmios de máquina são independentes: não são atribuídos a funcionários nem descontados no Ponto.</p>
+                      {gastosBarPremiosFiltrados.length === 0 ? (
+                        <div className="pdv-caixa-fechado-state">
+                          <FaTrophy size={40} />
+                          <h4>Nenhum prêmio registrado</h4>
+                        </div>
+                      ) : gastosBarSubView === "funcionarios" ? (
+                        <div className="pdv-gastos-bar-func-card">
+                          <div className="pdv-gastos-bar-func-header">
+                            <div className="pdv-gastos-bar-func-name"><FaTrophy size={14} /> Prêmios de máquina (sem funcionário)</div>
+                            <span className="pdv-gastos-bar-func-total">Total: {formatCurrency(gastosBarPremiosFiltrados.reduce((s, semana) => s + semana.total, 0))}</span>
+                          </div>
+                          {gastosBarPremiosFiltrados.flatMap((semana) => semana.premios).map(renderItemPremio)}
+                        </div>
+                      ) : (
+                        gastosBarPremiosFiltrados.map((semana, idx) => {
+                          const dataInicio = new Date(semana.semana + "T00:00:00");
+                          const dataFim = new Date(dataInicio);
+                          dataFim.setDate(dataFim.getDate() + 6);
+                          return (
+                            <details key={semana.semana} className="pdv-gastos-bar-semana-card" open={idx === 0}>
+                              <summary className="pdv-gastos-bar-semana-header">
+                                <span className="pdv-gastos-bar-semana-range">
+                                  📅 {dataInicio.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" })} — {dataFim.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit", year: "2-digit" })}
+                                </span>
+                                <div className="pdv-gastos-bar-semana-totais">
+                                  <span className="pdv-gastos-bar-tag total">Total: {formatCurrency(semana.total)}</span>
+                                </div>
+                              </summary>
+                              <div className="pdv-gastos-bar-grupo">{semana.premios.map(renderItemPremio)}</div>
+                            </details>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+
                   {/* Visão por Semana */}
-                  {gastosBarSubView === "semanas" && (
+                  {gastosBarFiltroTipo !== "PREMIO" && gastosBarSubView === "semanas" && (
                     <div className="pdv-gastos-bar-semanas">
                       {gastosBarSemanasFiltradas.length === 0 ? (
                         <div className="pdv-caixa-fechado-state">
@@ -3965,7 +4057,7 @@ const PDV = () => {
                   )}
 
                   {/* Visão por Funcionário */}
-                  {gastosBarSubView === "funcionarios" && (
+                  {gastosBarFiltroTipo !== "PREMIO" && gastosBarSubView === "funcionarios" && (
                     <div className="pdv-gastos-bar-funcionarios">
                       {gastosBarResumoFiltrado.length === 0 ? (
                         <div className="pdv-caixa-fechado-state">
@@ -4016,6 +4108,35 @@ const PDV = () => {
                   )}
                 </>
               )}
+            </div>
+          )}
+
+          {/* Comprovantes do prêmio */}
+          {comprovantesPremio && (
+            <div className="pdv-add-comanda-overlay" onClick={() => setComprovantesPremio(null)}>
+              <div className="pdv-add-comanda-modal" onClick={(e) => e.stopPropagation()}>
+                <div className="pdv-add-comanda-modal-header">
+                  <h3><FaTrophy size={16} /> Comprovantes — {formatCurrency(comprovantesPremio.premio.valor)}</h3>
+                  <button className="pdv-add-comanda-close" onClick={() => setComprovantesPremio(null)}><FaTimes /></button>
+                </div>
+                <div className="pdv-add-comanda-modal-body" style={{ maxHeight: "70vh", overflowY: "auto" }}>
+                  {comprovantesPremio.loading ? (
+                    <div className="pdv-caixa-fechado-state"><FaSpinner className="loading-iconn" size={30} /></div>
+                  ) : (
+                    <>
+                      <p style={{ color: "#aaa", fontSize: "0.9rem" }}>Ganho no caça-níquel</p>
+                      {comprovantesPremio.imagem1 ? <img src={comprovantesPremio.imagem1} alt="Comprovante do ganho" style={{ maxWidth: "100%", borderRadius: 8 }} /> : <p>Sem imagem.</p>}
+                      <p style={{ color: "#aaa", fontSize: "0.9rem" }}>Baixa do valor no jogo</p>
+                      {comprovantesPremio.imagem2 ? <img src={comprovantesPremio.imagem2} alt="Comprovante da baixa" style={{ maxWidth: "100%", borderRadius: 8 }} /> : <p>Sem imagem.</p>}
+                    </>
+                  )}
+                </div>
+                <div className="pdv-add-comanda-modal-footer">
+                  <button className="pdv-add-comanda-cancel-btn" onClick={() => setComprovantesPremio(null)}>
+                    <FaTimes size={11} /> Fechar
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 
@@ -4151,6 +4272,18 @@ const PDV = () => {
                   <button className="pdv-add-comanda-close" onClick={() => setShowFecharCaixaModal(false)}><FaTimes /></button>
                 </div>
                 <div className="pdv-add-comanda-modal-body">
+                  <p style={{ color: "#aaa", fontSize: "0.9rem", margin: "0 0 6px" }}>Ao fechar, todas as origens são zeradas:</p>
+                  <div style={{ display: "flex", gap: 12, flexWrap: "wrap", marginBottom: 12 }}>
+                    {["BAG", "MÁQUINA", "CAIXA"].map((nome) => {
+                      const og = origemSaldos.find((o) => o.nome === nome);
+                      return (
+                        <div key={nome} style={{ background: "#12122a", borderRadius: 8, padding: "6px 12px" }}>
+                          <div style={{ color: "#999", fontSize: "0.75rem" }}>{nome}</div>
+                          <strong style={{ color: "#22c55e" }}>{formatCurrency(og?.saldo ?? 0)}</strong>
+                        </div>
+                      );
+                    })}
+                  </div>
                   <label style={{ color: "#aaa", fontSize: "0.9rem", marginBottom: 6, display: "block" }}>Observação de fechamento (opcional)</label>
                   <input
                     type="text"
