@@ -59,7 +59,8 @@ const PDV = () => {
   // SAQUE (troco via máquina)
   const [saqueValor, setSaqueValor] = useState("");
   const [saqueObservacao, setSaqueObservacao] = useState("");
-  const [saqueFormaPagamento, setSaqueFormaPagamento] = useState("dinheiro");
+  const [saqueFormaPagamento, setSaqueFormaPagamento] = useState("");
+  const [saqueCobrando, setSaqueCobrando] = useState(null); // valor cobrado (saque + taxa) enquanto o Pix/maquininha do saque está aberto
   const [isLoadingSaque, setIsLoadingSaque] = useState(false);
   const [taxaSaque, setTaxaSaque] = useState(30); // percentual, ex: 30 = 30%
   const [taxaSaqueInput, setTaxaSaqueInput] = useState("");
@@ -532,18 +533,20 @@ const PDV = () => {
   };
 
   // Inicia o pagamento na maquininha: cria a order no Point e começa o polling
-  const iniciarPagamentoPoint = async (paymentMethodStr, paymentType, needsVale) => {
+  const iniciarPagamentoPoint = async (paymentMethodStr, paymentType, needsVale, saque = null) => {
     setIsLoading(true);
     setPointError("");
     setPointOrder(null);
     setPointStatus("creating");
     setShowPointModal(true);
-    pointPendingSaleRef.current = { paymentMethodStr, needsVale };
+    pointPendingSaleRef.current = { paymentMethodStr, needsVale, saque };
     try {
       const response = await axios.post(`${API_URL}/api/point/orders`, {
-        amount: valorCobrado,
+        amount: saque ? saque.cobrar : valorCobrado,
         paymentType: paymentType || null,
-        description: `Venda PDV - ${cart.length} item(ns)${saqueVendaNum > 0 ? ` + saque R$${saqueVendaNum.toFixed(2)}` : ""}`,
+        description: saque
+          ? `Saque PDV - R$${saque.valor.toFixed(2)}`
+          : `Venda PDV - ${cart.length} item(ns)${saqueVendaNum > 0 ? ` + saque R$${saqueVendaNum.toFixed(2)}` : ""}`,
         operator: auth?.userName || localStorage.getItem("userName") || null,
       });
       setPointOrder(response.data);
@@ -592,6 +595,15 @@ const PDV = () => {
   const finalizarVendaPoint = async (order) => {
     setPointStatus("processing");
     const pending = pointPendingSaleRef.current || {};
+    if (pending.saque) {
+      await concluirSaqueAprovado(
+        pending.saque,
+        "Pagamento aprovado na maquininha",
+        () => { setPointStatus("processed"); setShowPointModal(false); setSaqueCobrando(null); },
+        (msg) => { setPointStatus("sale_error"); setPointError(msg); }
+      );
+      return;
+    }
     try {
       const venda = await criarVenda(pending.paymentMethodStr, pending.needsVale);
       if (venda?.id) {
@@ -642,6 +654,7 @@ const PDV = () => {
     setPointOrder(null);
     setPointStatus("");
     setPointError("");
+    setSaqueCobrando(null);
     pointPendingSaleRef.current = null;
   };
 
@@ -665,22 +678,25 @@ const PDV = () => {
   };
 
   // Gera a cobrança Pix e abre o modal com o QR na tela.
-  const iniciarPagamentoPix = async (paymentMethodStr, needsVale) => {
+  const iniciarPagamentoPix = async (paymentMethodStr, needsVale, saque = null) => {
     setIsLoading(true);
     setPixError("");
     setPixData(null);
     setPixCopiado(false);
     setPixStatus("creating");
     setShowPixModal(true);
-    pixPendingSaleRef.current = { paymentMethodStr, needsVale };
+    pixPendingSaleRef.current = { paymentMethodStr, needsVale, saque };
+    const valorPix = saque ? saque.cobrar : valorCobrado;
     try {
       const token = localStorage.getItem("authToken");
       const headers = token ? { Authorization: `Bearer ${token}` } : {};
       const response = await axios.post(
         `${API_URL}/api/point/pix`,
         {
-          amount: valorCobrado,
-          description: `Venda PDV - ${cart.length} item(ns)${saqueVendaNum > 0 ? ` + saque R$${saqueVendaNum.toFixed(2)}` : ""}`,
+          amount: valorPix,
+          description: saque
+            ? `Saque PDV - R$${saque.valor.toFixed(2)}`
+            : `Venda PDV - ${cart.length} item(ns)${saqueVendaNum > 0 ? ` + saque R$${saqueVendaNum.toFixed(2)}` : ""}`,
           operator: auth?.userName || localStorage.getItem("userName") || null,
         },
         { headers }
@@ -690,7 +706,7 @@ const PDV = () => {
         qrCode: response.data.qrCode,
         qrCodeBase64: response.data.qrCodeBase64,
         ticketUrl: response.data.ticketUrl,
-        total: valorCobrado,
+        total: valorPix,
       });
       setPixStatus("waiting");
       iniciarPollingPix(response.data.id);
@@ -733,6 +749,15 @@ const PDV = () => {
   const finalizarVendaPix = async (pixId) => {
     setPixStatus("processing");
     const pending = pixPendingSaleRef.current || {};
+    if (pending.saque) {
+      await concluirSaqueAprovado(
+        pending.saque,
+        "Pix aprovado",
+        () => { setPixStatus("processed"); setShowPixModal(false); setSaqueCobrando(null); },
+        (msg) => { setPixStatus("sale_error"); setPixError(msg); }
+      );
+      return;
+    }
     try {
       const venda = await criarVenda(pending.paymentMethodStr, pending.needsVale);
       if (venda?.id) {
@@ -776,6 +801,7 @@ const PDV = () => {
     setPixStatus("");
     setPixError("");
     setPixCopiado(false);
+    setSaqueCobrando(null);
     pixPendingSaleRef.current = null;
   };
 
@@ -1745,6 +1771,31 @@ const PDV = () => {
     finally { setIsLoadingOrigemHistorico(false); }
   };
 
+  // Grava o saque e limpa o formulário (chamado direto ou após aprovação do Pix/maquininha)
+  const registrarSaque = async ({ valor, obs, formaValor, formaNome }) => {
+    const token = localStorage.getItem("authToken");
+    await axios.post(
+      `${API_URL}/api/pdv-saque`,
+      { valor, observacao: obs, formaPagamento: formaValor, formaPagamentoNome: formaNome },
+      { headers: token ? { Authorization: `Bearer ${token}` } : {} }
+    );
+    await fetchCaixaAtual();
+    setSaqueValor("");
+    setSaqueObservacao("");
+    setSaqueFormaPagamento("");
+  };
+
+  const concluirSaqueAprovado = async (saque, prefixo, onOk, onErro) => {
+    try {
+      await registrarSaque(saque);
+      onOk();
+      setMessage({ show: true, text: `${prefixo} e saque de ${formatCurrency(saque.valor)} registrado!`, type: "success" });
+      setTimeout(() => setMessage(null), 4000);
+    } catch (error) {
+      onErro(`${prefixo}, mas o saque não foi registrado: ${error?.response?.data?.error || "erro de conexão"}. Registre-o manualmente.`);
+    }
+  };
+
   // CONFIG VENDA - handler Saque
   const handleConfirmarSaque = async () => {
     const valorNum = parseFloat(saqueValor);
@@ -1758,22 +1809,33 @@ const PDV = () => {
       setTimeout(() => setMessage(null), 3000);
       return;
     }
+    const forma = formasPagamento.find((f) => f.valor === saqueFormaPagamento);
+    const formaNome = getFormaNome(saqueFormaPagamento);
+    const saque = {
+      valor: valorNum,
+      obs: saqueObservacao,
+      formaValor: saqueFormaPagamento,
+      formaNome,
+      cobrar: Number((valorNum * (1 + taxaSaque / 100)).toFixed(2)),
+    };
+    const pixOnline = !!(pointConfig?.tokenConfigured && forma?.pointEnabled && forma?.pointType === "pix_online");
+    const pointForma = !pixOnline && pointConfig?.configured && forma?.pointType !== "pix_online" ? getFormaPoint(saqueFormaPagamento) : null;
     setIsLoadingSaque(true);
     try {
-      await axios.post(
-        `${API_URL}/api/pdv-saque`,
-        {
-          valor: valorNum,
-          observacao: saqueObservacao,
-          formaPagamento: saqueFormaPagamento,
-          formaPagamentoNome: getFormaNome(saqueFormaPagamento),
-        },
-        { headers: { Authorization: `Bearer ${localStorage.getItem("token")}` } }
-      );
-      await fetchCaixaAtual();
-      setSaqueValor("");
-      setSaqueObservacao("");
-      setSaqueFormaPagamento("dinheiro");
+      if (pixOnline || pointForma) {
+        // Evita cobrar o cliente e depois não conseguir registrar a saída no caixa
+        const caixa = await axios.get(`${API_URL}/api/pdv-caixa-controle/atual`);
+        if (caixa.data?.status !== "ABERTO") {
+          setMessage({ show: true, text: "Nenhum caixa aberto. Abra o caixa antes de realizar um saque.", type: "error" });
+          setTimeout(() => setMessage(null), 4000);
+          return;
+        }
+        setSaqueCobrando(saque.cobrar);
+        if (pixOnline) await iniciarPagamentoPix(formaNome, false, saque);
+        else await iniciarPagamentoPoint(formaNome, pointForma.pointType, false, saque);
+        return;
+      }
+      await registrarSaque(saque);
       setMessage({ show: true, text: `Saque de ${formatCurrency(valorNum)} registrado!`, type: "success" });
       setTimeout(() => setMessage(null), 3000);
     } catch (e) {
@@ -2217,7 +2279,7 @@ const PDV = () => {
       }
     }
     const needsClients = isSplitPayment ? splitPayments.some(s => s.forma === "pendente") : paymentMethod === "pendente";
-    if (needsClients) { fetchClientesFiado(); fetchConfigLimites(); }
+    if (needsClients) { fetchClientesFiado(); fetchConfigLimites(); fetchComandasPendentes(); }
     setValePassword("");
     setValePasswordVerified(false);
     setSelectedClient(null);
@@ -2265,7 +2327,7 @@ const PDV = () => {
       const clienteComandas = comandasPendentes.find(c => c.id === selectedClient.id);
       const totalAberto = (clienteComandas?.totalComandas || 0) + valorPendente;
       if (limite && totalAberto > limite) {
-        setMessage({ show: true, text: `Limite de comanda excedido! Em aberto: ${formatCurrency(clienteComandas?.totalComandas || 0)} + ${formatCurrency(valorPendente)} = ${formatCurrency(totalAberto)}, Limite: ${formatCurrency(limite)}`, type: "error" });
+        setMessage({ show: true, text: `Limite da comanda atingido! Em aberto: ${formatCurrency(clienteComandas?.totalComandas || 0)} + ${formatCurrency(valorPendente)} = ${formatCurrency(totalAberto)}, Limite: ${formatCurrency(limite)}. Acerte (feche) a comanda do cliente para abrir uma nova.`, type: "error" });
         setTimeout(() => setMessage(null), 5000);
         return;
       }
@@ -2699,15 +2761,13 @@ const PDV = () => {
                     value={saqueFormaPagamento}
                     onChange={(e) => setSaqueFormaPagamento(e.target.value)}
                   >
-                    {formasPagamento.filter(f => f.ativo && f.valor !== "pendente").map((f) => (
+                    <option value="">Selecione...</option>
+                    {formasPagamento.filter(f => f.ativo && f.valor !== "pendente" && f.valor !== "dinheiro").map((f) => (
                       <option key={f.id} value={f.valor}>{f.nome}</option>
                     ))}
-                    {formasPagamento.filter(f => f.ativo && f.valor !== "pendente").length === 0 && (
-                      <option value="dinheiro">Dinheiro</option>
-                    )}
                   </select>
                   <span className="pdv-saque-forma-hint">
-                    Indique se o cliente pagou no ato (dinheiro) ou por meio integrado à maquininha (Pix, cartão…).
+                    O saque é entregue em dinheiro. Pix e cartão integrados geram o pagamento (QR Code ou maquininha) e o saque só é registrado após a aprovação.
                   </span>
                 </div>
                 <div className="pdv-saque-field">
@@ -2722,7 +2782,7 @@ const PDV = () => {
                 <button
                   className="pdv-saque-btn"
                   onClick={handleConfirmarSaque}
-                  disabled={isLoadingSaque || !saqueValor || parseFloat(saqueValor) <= 0}
+                  disabled={isLoadingSaque || !saqueValor || parseFloat(saqueValor) <= 0 || !saqueFormaPagamento}
                 >
                   {isLoadingSaque ? "Registrando..." : "Confirmar Saque"}
                 </button>
@@ -4988,6 +5048,14 @@ const PDV = () => {
                 {selectedClient && (
                   <div className="pdv-selected-client">
                     ✅ Cliente: <strong>{selectedClient.name}</strong> — Débito atual: {formatCurrency(selectedClient.totalDebt)}
+                    {(() => {
+                      const aberta = comandasPendentes.find((c) => c.id === selectedClient.id);
+                      return aberta ? (
+                        <div style={{ marginTop: 4, fontSize: "0.85rem" }}>
+                          Comanda em aberto: {formatCurrency(aberta.totalComandas)} — os itens serão adicionados a ela.
+                        </div>
+                      ) : null;
+                    })()}
                   </div>
                 )}
               </div>
@@ -5056,7 +5124,7 @@ const PDV = () => {
             <h3 style={{ textShadow: "none" }}><FaCashRegister /> Pagamento na Maquininha</h3>
 
             <div className="pdv-point-body">
-              <div className="pdv-point-amount">{formatCurrency(valorCobrado)}</div>
+              <div className="pdv-point-amount">{formatCurrency(saqueCobrando ?? valorCobrado)}</div>
               <div className="pdv-point-forma">{getFormaNome(paymentMethod)}{saqueVendaNum > 0 ? ` — inclui saque ${formatCurrency(saqueVendaNum)}` : ""}</div>
 
               {(pointStatus === "creating" || pointStatus === "waiting" || pointStatus === "action_required" || pointStatus === "processing") && (
